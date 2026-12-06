@@ -5,8 +5,8 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "module": "esnext",
-    "moduleResolution": "bundler",
+    "module": "commonjs",
+    "moduleResolution": "node10",
     "isolatedModules": true
   },
   "include": ["api/**/*.ts", "middleware.ts"],
