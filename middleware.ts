@@ -33,6 +33,28 @@ function wantsHtml(req: Request, pathname: string): boolean {
   return accept.includes("text/html") || pathname === "/" || pathname.endsWith(".html");
 }
 
+const escapeHtml = (v: string) =>
+  v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
+
+// หน้า 403 ของ /admin: บอกว่า login เป็นใคร + ปุ่มออกจากระบบเพื่อเข้าด้วยบัญชีแอดมิน
+function forbiddenPage(name: string, user: string): string {
+  const who = name === user ? escapeHtml(user) : `${escapeHtml(name)} (${escapeHtml(user)})`;
+  return `<!doctype html><html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>เฉพาะผู้ดูแลระบบ</title><style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;font-family:"Segoe UI","Noto Sans Thai",Tahoma,sans-serif;color:#0f2137;background:linear-gradient(160deg,#ecfdf5,#f8fafc 55%,#e0f2fe)}
+.card{max-width:400px;width:100%;background:#fff;border-radius:18px;padding:30px 28px;box-shadow:0 20px 45px -20px rgba(15,23,42,.35);text-align:center}
+.icon{width:52px;height:52px;margin:0 auto 10px;border-radius:50%;background:#fff3d6;color:#b45309;display:grid;place-items:center;font-size:26px;font-weight:700}
+h1{font-size:20px;margin:0 0 8px}p{margin:0 0 6px;color:#475569;font-size:15px}b{color:#0f2137}
+button,a.btn{display:block;width:100%;box-sizing:border-box;margin-top:14px;padding:12px;border-radius:10px;font:inherit;font-size:15px;font-weight:600;cursor:pointer;text-decoration:none}
+button{background:#0a7a5d;color:#fff;border:0}button:hover{background:#0b5a46}button[disabled]{opacity:.6}
+a.btn{background:#fff;color:#0a7a5d;border:1px solid #0a7a5d}
+</style></head><body><main class="card"><div class="icon">!</div><h1>เฉพาะผู้ดูแลระบบ</h1>
+<p>ตอนนี้คุณเข้าสู่ระบบเป็น <b>${who}</b></p><p>บัญชีนี้ไม่มีสิทธิ์เปิดหน้านี้</p>
+<button id="sw" type="button">ออกจากระบบ แล้วเข้าด้วยบัญชีผู้ดูแล</button><a class="btn" href="/">กลับหน้าหลัก</a></main>
+<script>document.getElementById("sw").onclick=function(){this.disabled=true;fetch("/api/auth/logout",{method:"POST",credentials:"same-origin"}).catch(function(){}).then(function(){location.href="/login.html?next="+encodeURIComponent(location.pathname)})}</script>
+</body></html>`;
+}
+
 export default async function middleware(req: Request, context?: MiddlewareContext): Promise<Response | undefined> {
   const url = new URL(req.url);
   const { pathname } = url;
@@ -52,7 +74,10 @@ export default async function middleware(req: Request, context?: MiddlewareConte
     // หน้า /admin และ /api/admin/* เฉพาะแอดมิน (AUTH_ADMINS)
     if (isAdminPath(pathname) && !isAdmin(session)) {
       return wantsHtml(req, pathname)
-        ? new Response("เฉพาะผู้ดูแลระบบ", { status: 403, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } })
+        ? new Response(forbiddenPage(session.n || session.u, session.u), {
+            status: 403,
+            headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+          })
         : new Response(JSON.stringify({ ok: false, error: "forbidden" }), {
             status: 403,
             headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },

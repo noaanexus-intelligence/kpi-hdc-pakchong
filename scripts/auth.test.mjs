@@ -319,7 +319,11 @@ test("middleware: /admin เฉพาะแอดมิน", async () => {
   const req = (path, tok, accept = "text/html") => new Request(`https://x.test${path}`, { headers: { accept, cookie: `kpi_session=${tok}` } });
   assert.equal(await mw(req("/admin/", tokAdmin)), undefined);
   assert.equal(await mw(req("/api/admin/summary", tokAdmin, "*/*")), undefined);
-  assert.equal((await mw(req("/admin/", tokQa))).status, 403);
+  const page = await mw(req("/admin/", tokQa));
+  assert.equal(page.status, 403);
+  assert.match(page.headers.get("content-type"), /text\/html/);
+  const html = await page.text();
+  assert.ok(html.includes("<b>qa1</b>") && html.includes("/api/auth/logout") && html.includes("/login.html?next="));
   const api = await mw(req("/api/admin/events", tokQa, "*/*"));
   assert.equal(api.status, 403);
   assert.equal((await api.json()).error, "forbidden");
