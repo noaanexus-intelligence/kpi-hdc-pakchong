@@ -13,6 +13,9 @@
 //   AUTH_LOG     (ไม่บังคับ) ส่งบันทึกการเข้าใช้ไปฐานข้อมูลกลาง (Supabase) รูปแบบ JSON:
 //                {"url":"https://<ref>.supabase.co","key":"sb_publishable_...","token":"<ingest token>"}
 //                ไม่ตั้ง = ไม่บันทึก (เว็บทำงานปกติ); ส่ง log ไม่สำเร็จก็ไม่กระทบการ login
+//   AUTH_ADMINS  (ไม่บังคับ) ชื่อผู้ใช้ที่เปิดหน้า /admin ได้ คั่นด้วยจุลภาค เช่น "admin00242"
+//                ต้องเป็นบัญชีใน AUTH_USERS เท่านั้น (บัญชีผู้ทดสอบเป็นแอดมินไม่ได้)
+//   AUTH_LOG_READ (ไม่บังคับ) รูปแบบเดียวกับ AUTH_LOG แต่ใช้ read token สำหรับหน้า /admin
 
 declare const process: { env: Record<string, string | undefined> };
 
@@ -289,12 +292,12 @@ export function json(body: unknown, status = 200, extra: Record<string, string> 
 }
 
 // ---------- access log (บันทึกการเข้าใช้) ----------
-export type AuthEvent = "login_ok" | "login_fail" | "logout" | "page_view";
+export type AuthEvent = "login_ok" | "login_fail" | "logout" | "page_view" | "admin_view";
 type LogConfig = { url: string; key: string; token: string };
 type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
-function getLogConfig(): LogConfig | null {
-  const raw = process.env.AUTH_LOG;
+function getLogConfig(name: "AUTH_LOG" | "AUTH_LOG_READ" = "AUTH_LOG"): LogConfig | null {
+  const raw = process.env[name];
   if (!raw) return null;
   try {
     const c = JSON.parse(raw);
@@ -356,5 +359,52 @@ export async function logEvent(
   } catch {
     console.warn("[auth] access log failed (network)");
     return false;
+  }
+}
+
+// ---------- admin (หน้า /admin) ----------
+// แอดมิน = ชื่ออยู่ใน AUTH_ADMINS และเป็นบัญชีหลักใน AUTH_USERS (ผู้ทดสอบเป็นแอดมินไม่ได้)
+export function isAdmin(session: Session | null): boolean {
+  if (!session) return false;
+  const admins = (process.env.AUTH_ADMINS || "")
+    .split(",")
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+  const u = session.u.toLowerCase();
+  if (!admins.includes(u)) return false;
+  const main = parseUsers(process.env.AUTH_USERS) || [];
+  return main.some((x) => x.u.toLowerCase() === u);
+}
+
+export function isAdminPath(pathname: string): boolean {
+  return pathname === "/admin" || pathname === "/admin.html" || pathname.startsWith("/admin/") || pathname.startsWith("/api/admin/");
+}
+
+// รายชื่อผู้ทดสอบ + วันหมดอายุ (ไม่ส่ง hash / TOTP secret ออกไป)
+export function listTesters(): { u: string; n: string; x: number | null }[] {
+  return (parseUsers(process.env.AUTH_USERS_TEST) || []).map((t) => ({ u: t.u, n: t.n || t.u, x: t.x ?? null }));
+}
+
+// เรียกฟังก์ชันอ่านบันทึกใน Supabase ด้วย read token (AUTH_LOG_READ)
+export async function adminRpc(
+  fn: "admin_auth_summary" | "admin_auth_events",
+  args: Record<string, unknown>,
+  fetchImpl: FetchLike = (input, init) => fetch(input, init),
+): Promise<{ ok: boolean; status: number; data: unknown }> {
+  const cfg = getLogConfig("AUTH_LOG_READ");
+  if (!cfg) return { ok: false, status: 503, data: null };
+  try {
+    const res = await fetchImpl(`${cfg.url.replace(/\/+$/, "")}/rest/v1/rpc/${fn}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: cfg.key },
+      body: JSON.stringify({ p_token: cfg.token, ...args }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) console.warn(`[admin] ${fn} failed status=${res.status}`);
+    return { ok: res.ok, status: res.status, data };
+  } catch {
+    console.warn(`[admin] ${fn} failed (network)`);
+    return { ok: false, status: 502, data: null };
   }
 }

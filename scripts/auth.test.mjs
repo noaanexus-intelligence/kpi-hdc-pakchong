@@ -30,6 +30,8 @@ async function setup() {
   process.env.AUTH_USERS = JSON.stringify([{ u: "tester", n: "ผู้ทดสอบ", h, t: TOTP }]);
   delete process.env.AUTH_USERS_TEST;
   delete process.env.AUTH_LOG;
+  delete process.env.AUTH_LOG_READ;
+  delete process.env.AUTH_ADMINS;
   return h;
 }
 
@@ -286,4 +288,40 @@ test("login/logout API: บันทึก login_ok, login_fail, logout พร�
   } finally {
     f.restore();
   }
+});
+
+// ---------- หน้า /admin ----------
+test("isAdmin: ต้องอยู่ใน AUTH_ADMINS และเป็นบัญชีหลัก (ผู้ทดสอบไม่ได้)", async () => {
+  const h = await setup();
+  const sec = Math.floor(Date.now() / 1000);
+  process.env.AUTH_USERS_TEST = JSON.stringify([{ u: "qa1", h, t: TOTP, x: sec + 3600 }]);
+  const S = (u) => ({ u, n: u, iat: sec, exp: sec + 60 });
+  assert.equal(auth.isAdmin(S("tester")), false); // ยังไม่ตั้ง AUTH_ADMINS
+  process.env.AUTH_ADMINS = " Tester , qa1 ";
+  assert.equal(auth.isAdmin(S("tester")), true);
+  assert.equal(auth.isAdmin(S("qa1")), false);
+  assert.equal(auth.isAdmin(S("ghost")), false);
+  assert.equal(auth.isAdmin(null), false);
+  assert.deepEqual(auth.listTesters(), [{ u: "qa1", n: "qa1", x: sec + 3600 }]);
+  for (const p of ["/admin", "/admin/", "/admin/index.html", "/admin.html", "/api/admin/summary"]) assert.ok(auth.isAdminPath(p), p);
+  for (const p of ["/administrator", "/api/adminx", "/"]) assert.ok(!auth.isAdminPath(p), p);
+});
+
+test("middleware: /admin เฉพาะแอดมิน", async () => {
+  const h = await setup();
+  const sec = Math.floor(Date.now() / 1000);
+  process.env.AUTH_USERS_TEST = JSON.stringify([{ u: "qa1", h, t: TOTP, x: sec + 3600 }]);
+  process.env.AUTH_ADMINS = "tester";
+  const { default: mw } = await import("../middleware.ts");
+  const users = auth.getUsers();
+  const tokAdmin = await auth.signSession(users.find((x) => x.u === "tester"), SECRET);
+  const tokQa = await auth.signSession(users.find((x) => x.u === "qa1"), SECRET);
+  const req = (path, tok, accept = "text/html") => new Request(`https://x.test${path}`, { headers: { accept, cookie: `kpi_session=${tok}` } });
+  assert.equal(await mw(req("/admin/", tokAdmin)), undefined);
+  assert.equal(await mw(req("/api/admin/summary", tokAdmin, "*/*")), undefined);
+  assert.equal((await mw(req("/admin/", tokQa))).status, 403);
+  const api = await mw(req("/api/admin/events", tokQa, "*/*"));
+  assert.equal(api.status, 403);
+  assert.equal((await api.json()).error, "forbidden");
+  assert.equal(await mw(req("/", tokQa)), undefined); // หน้าอื่นยังเข้าได้
 });

@@ -1,7 +1,7 @@
 // Vercel Routing Middleware: บังคับ login 2 ชั้น (รหัสผ่าน + TOTP) ก่อนเข้าถึงทุกไฟล์และทุก API
 // ยกเว้นหน้า login, API สำหรับ login/logout และโลโก้ที่หน้า login ใช้
 // ถ้ายังไม่ได้ตั้ง AUTH_SECRET / AUTH_USERS จะปิดเว็บไว้ (fail-closed) แทนที่จะเปิดให้เข้าได้
-import { getSecret, getUsers, logEvent, readCookie, SESSION_COOKIE, verifySession } from "./api/_auth";
+import { getSecret, getUsers, isAdmin, isAdminPath, logEvent, readCookie, SESSION_COOKIE, verifySession } from "./api/_auth";
 
 // Vercel ส่ง context.waitUntil มาให้ เพื่อส่ง log หลังตอบผู้ใช้แล้ว (ไม่ทำให้หน้าเว็บช้า)
 type MiddlewareContext = { waitUntil?: (p: Promise<unknown>) => void };
@@ -49,6 +49,15 @@ export default async function middleware(req: Request, context?: MiddlewareConte
   const token = readCookie(req, SESSION_COOKIE);
   const session = token ? await verifySession(token, secret) : null;
   if (session) {
+    // หน้า /admin และ /api/admin/* เฉพาะแอดมิน (AUTH_ADMINS)
+    if (isAdminPath(pathname) && !isAdmin(session)) {
+      return wantsHtml(req, pathname)
+        ? new Response("เฉพาะผู้ดูแลระบบ", { status: 403, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } })
+        : new Response(JSON.stringify({ ok: false, error: "forbidden" }), {
+            status: 403,
+            headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+          });
+    }
     // บันทึกเฉพาะการเปิดหน้าเว็บ (ไม่บันทึกไฟล์ JSON/รูป/API ทุกครั้ง)
     if (req.method === "GET" && wantsHtml(req, pathname)) {
       const p = logEvent(req, "page_view", session.u, session.sid);
