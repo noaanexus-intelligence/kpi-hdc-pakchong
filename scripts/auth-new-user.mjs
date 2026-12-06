@@ -5,8 +5,10 @@
 //   1) secret สำหรับเพิ่มในแอป Authenticator (พิมพ์เองหรือสร้าง QR ในเครื่องจากลิงก์ otpauth://)
 //   2) JSON ของผู้ใช้ที่ต้องนำไปรวมใน AUTH_USERS บน Vercel
 // รัน AUTH_TOTP_CHECK=1 เพื่อให้สคริปต์ขอรหัส 6 หลักจากแอปมาตรวจทันที (แนะนำ)
+// ตั้ง AUTH_OUT_FILE=<path> เพื่อเขียน JSON ผู้ใช้ต่อท้ายไฟล์นั้น (บรรทัดละคน) แทนการพิมพ์ออกจอ
 // ข้อมูลที่พิมพ์ออกมาเป็นความลับ — อย่า commit หรือส่งในแชต
 import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 
 // api/_auth.ts เป็น ESM TypeScript แต่โปรเจกต์ไม่มี "type":"module" — บอก Node ให้โหลดแบบ ESM
@@ -72,6 +74,11 @@ if (process.env.AUTH_TOTP_CHECK === "1") {
   console.log("ตรวจรหัสผ่านแอปสำเร็จ ✓");
 }
 
-console.log("\n=== 2) นำ object นี้ไปใส่ใน JSON array ของ AUTH_USERS บน Vercel ===");
-console.log(JSON.stringify(entry));
+if (process.env.AUTH_OUT_FILE) {
+  appendFileSync(process.env.AUTH_OUT_FILE, JSON.stringify(entry) + "\n", "utf8");
+  console.log(`\nบันทึกผู้ใช้ ${entry.u} แล้ว`);
+} else {
+  console.log("\n=== 2) นำ object นี้ไปใส่ใน JSON array ของ AUTH_USERS บน Vercel ===");
+  console.log(JSON.stringify(entry));
+}
 rl.close();
