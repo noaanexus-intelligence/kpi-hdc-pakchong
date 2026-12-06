@@ -63,9 +63,9 @@
 
     <div class="user-zone">
       <div class="user-menu-label">เมนูผู้ใช้งาน <span>นครราชสีมา</span></div>
-      <button class="user-button" type="button">
+      <button class="user-button" id="userButton" type="button" title="ออกจากระบบ">
         <span class="avatar"></span>
-        <span>สสอ.ปากช่อง</span>
+        <span id="userName">สสอ.ปากช่อง</span>
         <span class="chevron"></span>
       </button>
       <button class="alert-button" type="button" aria-label="แจ้งเตือน">
@@ -729,6 +729,33 @@
   </div>
 
 
+  <script>
+    /* ===== Session (รหัสผ่าน + TOTP ตรวจฝั่งเซิร์ฟเวอร์ใน middleware.ts) ===== */
+    (function () {
+      // session หมดอายุระหว่างใช้งาน → คำขอในเว็บเดียวกันได้ 401 → พากลับหน้า login
+      var nativeFetch = window.fetch.bind(window);
+      window.fetch = function (input, init) {
+        return nativeFetch(input, init).then(function (res) {
+          var url = new URL(typeof input === 'string' ? input : input.url, location.href);
+          if (res.status === 401 && url.origin === location.origin && url.pathname.indexOf('/api/auth/') !== 0) {
+            location.replace('/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash));
+          }
+          return res;
+        });
+      };
+      fetch('/api/auth/me', { cache: 'no-store' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (j) { if (j && j.name) document.getElementById('userName').textContent = j.name; })
+        .catch(function () {});
+      var btn = document.getElementById('userButton');
+      if (btn) btn.addEventListener('click', function () {
+        if (!confirm('ออกจากระบบ?')) return;
+        nativeFetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' })
+          .catch(function () {})
+          .then(function () { location.replace('/login'); });
+      });
+    })();
+  </script>
   <script src="script.js"></script>
   <script src="coverage.js"></script>
   <script>

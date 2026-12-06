@@ -9,6 +9,6 @@
     "moduleResolution": "bundler",
     "isolatedModules": true
   },
-  "include": ["api/**/*.ts"],
+  "include": ["api/**/*.ts", "middleware.ts"],
   "exclude": ["node_modules"]
 }

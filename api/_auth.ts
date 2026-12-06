@@ -1,0 +1,246 @@
+// ระบบยืนยันตัวตน 2 ชั้น (รหัสผ่าน + TOTP) — ใช้ร่วมกันระหว่าง middleware.ts และ api/auth/*
+// ไฟล์ที่ขึ้นต้นด้วย "_" ใน api/ จะไม่ถูก Vercel สร้างเป็น function
+// ใช้ Web Crypto เท่านั้น จึงรันได้ทั้งใน Routing Middleware, Vercel Functions และ Node 24 (สคริปต์สร้างผู้ใช้)
+//
+// Environment variables ที่ต้องตั้งใน Vercel (Production + Preview):
+//   AUTH_SECRET  สตริงสุ่มยาว ≥ 32 ตัวอักษร ใช้เซ็นคุกกี้ session (เปลี่ยนค่า = บังคับทุกคน login ใหม่)
+//   AUTH_USERS   JSON array: [{"u":"username","n":"ชื่อที่แสดง","h":"pbkdf2$...","t":"BASE32TOTPSECRET"}]
+//                สร้างด้วย: node scripts/auth-new-user.mjs <username> "<ชื่อที่แสดง>"
+
+declare const process: { env: Record<string, string | undefined> };
+
+export const SESSION_COOKIE = "kpi_session";
+export const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 ชั่วโมง
+const PBKDF2_ITERATIONS = 210_000;
+const MIN_SECRET_LENGTH = 32;
+
+export type AuthUser = { u: string; n?: string; h: string; t: string };
+export type Session = { u: string; n: string; iat: number; exp: number };
+
+const enc = new TextEncoder();
+
+// ---------- encoding helpers ----------
+function toB64Url(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromB64Url(s: string): Uint8Array {
+  const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+export function base32Encode(bytes: Uint8Array): string {
+  let bits = 0, value = 0, out = "";
+  for (const b of bytes) {
+    value = (value << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      out += B32[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
+  return out;
+}
+
+export function base32Decode(input: string): Uint8Array {
+  const clean = input.toUpperCase().replace(/[\s=-]/g, "");
+  let bits = 0, value = 0;
+  const out: number[] = [];
+  for (const ch of clean) {
+    const idx = B32.indexOf(ch);
+    if (idx < 0) throw new Error("invalid base32");
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  return timingSafeEqual(enc.encode(a), enc.encode(b));
+}
+
+// ---------- configuration ----------
+export function getSecret(): string | null {
+  const s = process.env.AUTH_SECRET;
+  return s && s.length >= MIN_SECRET_LENGTH ? s : null;
+}
+
+export function getUsers(): AuthUser[] | null {
+  const raw = process.env.AUTH_USERS;
+  if (!raw) return null;
+  try {
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return null;
+    const valid = list.filter(
+      (x): x is AuthUser =>
+        x && typeof x.u === "string" && typeof x.h === "string" && typeof x.t === "string",
+    );
+    return valid.length ? valid : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isConfigured(): boolean {
+  return getSecret() !== null && getUsers() !== null;
+}
+
+// ---------- password (PBKDF2-SHA256) ----------
+async function pbkdf2(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: salt as BufferSource, iterations },
+    key,
+    256,
+  );
+  return new Uint8Array(bits);
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await pbkdf2(password, salt, PBKDF2_ITERATIONS);
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${toB64Url(salt)}$${toB64Url(hash)}`;
+}
+
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isInteger(iterations) || iterations < 10_000 || iterations > 5_000_000) return false;
+  const expected = fromB64Url(parts[3]);
+  const actual = await pbkdf2(password, fromB64Url(parts[2]), iterations);
+  return timingSafeEqual(actual, expected);
+}
+
+// ---------- TOTP (RFC 6238: HMAC-SHA1, 30 วินาที, 6 หลัก) ----------
+export function newTotpSecret(): string {
+  return base32Encode(crypto.getRandomValues(new Uint8Array(20)));
+}
+
+export async function totpAt(secretB32: string, counter: number): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    base32Decode(secretB32) as BufferSource,
+    { name: "HMAC", hash: "SHA-1" },
+    false,
+    ["sign"],
+  );
+  const msg = new Uint8Array(8);
+  let c = counter;
+  for (let i = 7; i >= 0; i--) {
+    msg[i] = c & 0xff;
+    c = Math.floor(c / 256);
+  }
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, msg));
+  const off = mac[mac.length - 1] & 0x0f;
+  const bin =
+    ((mac[off] & 0x7f) << 24) | (mac[off + 1] << 16) | (mac[off + 2] << 8) | mac[off + 3];
+  return String(bin % 1_000_000).padStart(6, "0");
+}
+
+/** ยอมรับรหัสช่วงเวลาปัจจุบัน ±1 ช่วง (±30 วินาที) เผื่อนาฬิกามือถือคลาดเคลื่อน */
+export async function verifyTotp(secretB32: string, code: string, nowMs = Date.now()): Promise<boolean> {
+  const clean = code.replace(/\s/g, "");
+  if (!/^\d{6}$/.test(clean)) return false;
+  const counter = Math.floor(nowMs / 1000 / 30);
+  let ok = false;
+  for (const d of [-1, 0, 1]) {
+    // ตรวจครบทุกช่วงเสมอ เพื่อให้เวลาตอบสนองคงที่
+    if (timingSafeEqualStr(await totpAt(secretB32, counter + d), clean)) ok = true;
+  }
+  return ok;
+}
+
+export function otpauthUri(issuer: string, account: string, secretB32: string): string {
+  const label = encodeURIComponent(`${issuer}:${account}`);
+  return `otpauth://totp/${label}?secret=${secretB32}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+}
+
+// ---------- session cookie (HMAC-SHA256) ----------
+async function hmacKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [
+    "sign",
+    "verify",
+  ]);
+}
+
+export async function signSession(user: AuthUser, secret: string, nowMs = Date.now()): Promise<string> {
+  const iat = Math.floor(nowMs / 1000);
+  const session: Session = { u: user.u, n: user.n || user.u, iat, exp: iat + SESSION_TTL_SECONDS };
+  const payload = toB64Url(enc.encode(JSON.stringify(session)));
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(secret), enc.encode(payload)));
+  return `${payload}.${toB64Url(sig)}`;
+}
+
+export async function verifySession(token: string, secret: string, nowMs = Date.now()): Promise<Session | null> {
+  const dot = token.indexOf(".");
+  if (dot <= 0) return null;
+  const payload = token.slice(0, dot);
+  let sig: Uint8Array;
+  try {
+    sig = fromB64Url(token.slice(dot + 1));
+  } catch {
+    return null;
+  }
+  const valid = await crypto.subtle.verify("HMAC", await hmacKey(secret), sig as BufferSource, enc.encode(payload));
+  if (!valid) return null;
+  try {
+    const s = JSON.parse(new TextDecoder().decode(fromB64Url(payload))) as Session;
+    if (typeof s.u !== "string" || typeof s.exp !== "number") return null;
+    if (s.exp <= Math.floor(nowMs / 1000)) return null;
+    // ผู้ใช้ที่ถูกลบออกจาก AUTH_USERS แล้วจะใช้ session เดิมไม่ได้
+    const users = getUsers();
+    if (!users || !users.some((x) => x.u === s.u)) return null;
+    return s;
+  } catch {
+    return null;
+  }
+}
+
+export function readCookie(req: Request, name: string): string | null {
+  const header = req.headers.get("cookie");
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const i = part.indexOf("=");
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return null;
+}
+
+export function sessionCookie(value: string, maxAge: number): string {
+  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+}
+
+export async function getSession(req: Request): Promise<Session | null> {
+  const secret = getSecret();
+  if (!secret) return null;
+  const token = readCookie(req, SESSION_COOKIE);
+  return token ? verifySession(token, secret) : null;
+}
+
+export function json(body: unknown, status = 200, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...extra },
+  });
+}
