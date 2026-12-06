@@ -6,6 +6,10 @@
 //   AUTH_SECRET  สตริงสุ่มยาว ≥ 32 ตัวอักษร ใช้เซ็นคุกกี้ session (เปลี่ยนค่า = บังคับทุกคน login ใหม่)
 //   AUTH_USERS   JSON array: [{"u":"username","n":"ชื่อที่แสดง","h":"pbkdf2$...","t":"BASE32TOTPSECRET"}]
 //                สร้างด้วย: node scripts/auth-new-user.mjs <username> "<ชื่อที่แสดง>"
+//   AUTH_USERS_TEST (ไม่บังคับ) บัญชีผู้ทดสอบ รูปแบบเดียวกัน + "x": เวลาหมดอายุ (unix วินาที)
+//                เมื่อถึงเวลา x จะ login ไม่ได้ และ session ที่เปิดค้างจะใช้ไม่ได้ทันที
+//                ลบตัวแปรนี้ (แล้ว redeploy) = ยกเลิกผู้ทดสอบทั้งหมดโดยไม่กระทบ AUTH_USERS
+//                ชื่อผู้ใช้ที่ซ้ำกับ AUTH_USERS จะถูกข้าม (บัญชีหลักมีสิทธิ์ก่อน)
 
 declare const process: { env: Record<string, string | undefined> };
 
@@ -14,7 +18,7 @@ export const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 ชั่วโมง
 const PBKDF2_ITERATIONS = 210_000;
 const MIN_SECRET_LENGTH = 32;
 
-export type AuthUser = { u: string; n?: string; h: string; t: string };
+export type AuthUser = { u: string; n?: string; h: string; t: string; x?: number };
 export type Session = { u: string; n: string; iat: number; exp: number };
 
 const enc = new TextEncoder();
@@ -84,20 +88,46 @@ export function getSecret(): string | null {
   return s && s.length >= MIN_SECRET_LENGTH ? s : null;
 }
 
-export function getUsers(): AuthUser[] | null {
-  const raw = process.env.AUTH_USERS;
+function parseUsers(raw: string | undefined): AuthUser[] | null {
   if (!raw) return null;
   try {
     const list = JSON.parse(raw);
     if (!Array.isArray(list)) return null;
-    const valid = list.filter(
+    return list.filter(
       (x): x is AuthUser =>
-        x && typeof x.u === "string" && typeof x.h === "string" && typeof x.t === "string",
+        x &&
+        typeof x.u === "string" &&
+        typeof x.h === "string" &&
+        typeof x.t === "string" &&
+        (x.x === undefined || typeof x.x === "number"),
     );
-    return valid.length ? valid : null;
   } catch {
     return null;
   }
+}
+
+// รวม AUTH_USERS (บังคับ) กับ AUTH_USERS_TEST (ไม่บังคับ) และตัดบัญชีที่หมดอายุแล้วออก
+// ถ้า AUTH_USERS ไม่มี/ผิดรูปแบบ ถือว่ายังไม่ตั้งค่า (ระบบปิดไว้ก่อน)
+export function getUsers(nowMs = Date.now()): AuthUser[] | null {
+  const main = parseUsers(process.env.AUTH_USERS);
+  if (!main || !main.length) return null;
+  const now = Math.floor(nowMs / 1000);
+  const seen = new Set<string>();
+  const out: AuthUser[] = [];
+  for (const user of [...main, ...(parseUsers(process.env.AUTH_USERS_TEST) || [])]) {
+    const key = user.u.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (user.x !== undefined && user.x <= now) continue;
+    out.push(user);
+  }
+  return out.length ? out : null;
+}
+
+// อายุ session (วินาที) ของผู้ใช้คนนี้ — ไม่เกิน 12 ชม. และไม่เกินเวลาหมดอายุของบัญชี
+export function sessionTtlFor(user: AuthUser, nowMs = Date.now()): number {
+  const now = Math.floor(nowMs / 1000);
+  return user.x === undefined ? SESSION_TTL_SECONDS : Math.max(0, Math.min(SESSION_TTL_SECONDS, user.x - now));
 }
 
 export function isConfigured(): boolean {
@@ -185,7 +215,7 @@ async function hmacKey(secret: string): Promise<CryptoKey> {
 
 export async function signSession(user: AuthUser, secret: string, nowMs = Date.now()): Promise<string> {
   const iat = Math.floor(nowMs / 1000);
-  const session: Session = { u: user.u, n: user.n || user.u, iat, exp: iat + SESSION_TTL_SECONDS };
+  const session: Session = { u: user.u, n: user.n || user.u, iat, exp: iat + sessionTtlFor(user, nowMs) };
   const payload = toB64Url(enc.encode(JSON.stringify(session)));
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(secret), enc.encode(payload)));
   return `${payload}.${toB64Url(sig)}`;
@@ -207,8 +237,8 @@ export async function verifySession(token: string, secret: string, nowMs = Date.
     const s = JSON.parse(new TextDecoder().decode(fromB64Url(payload))) as Session;
     if (typeof s.u !== "string" || typeof s.exp !== "number") return null;
     if (s.exp <= Math.floor(nowMs / 1000)) return null;
-    // ผู้ใช้ที่ถูกลบออกจาก AUTH_USERS แล้วจะใช้ session เดิมไม่ได้
-    const users = getUsers();
+    // ผู้ใช้ที่ถูกลบออกหรือหมดอายุแล้วจะใช้ session เดิมไม่ได้
+    const users = getUsers(nowMs);
     if (!users || !users.some((x) => x.u === s.u)) return null;
     return s;
   } catch {

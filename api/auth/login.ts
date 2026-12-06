@@ -1,9 +1,9 @@
 import {
-  SESSION_TTL_SECONDS,
   getSecret,
   getUsers,
   json,
   sessionCookie,
+  sessionTtlFor,
   signSession,
   verifyPassword,
   verifyTotp,
@@ -61,9 +61,10 @@ export async function POST(req: Request): Promise<Response> {
     return json({ ok: false, error: "ชื่อผู้ใช้ รหัสผ่าน หรือรหัส 6 หลักไม่ถูกต้อง" }, 401);
   }
 
-  const token = await signSession(user, secret);
+  const now = Date.now();
+  const token = await signSession(user, secret, now);
   console.info(`[auth] login ok user=${user.u}`);
   return json({ ok: true, name: user.n || user.u }, 200, {
-    "Set-Cookie": sessionCookie(token, SESSION_TTL_SECONDS),
+    "Set-Cookie": sessionCookie(token, sessionTtlFor(user, now)),
   });
 }
