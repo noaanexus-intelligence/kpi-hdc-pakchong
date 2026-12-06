@@ -63,7 +63,26 @@ console.log("\n=== 1) เพิ่มบัญชีในแอป Authenticato
 console.log(`ชื่อบัญชี : ${issuer} (${entry.u})`);
 console.log(`Secret key: ${secret.match(/.{1,4}/g).join(" ")}`);
 console.log("ประเภท    : ตามเวลา (Time-based), 6 หลัก, 30 วินาที");
-console.log(`otpauth   : ${otpauthUri(issuer, entry.u, secret)}`);
+const uri = otpauthUri(issuer, entry.u, secret);
+console.log(`otpauth   : ${uri}`);
+
+// QR code (ไม่บังคับ): AUTH_QR_LIB=<โฟลเดอร์ที่ติดตั้ง npm qrcode ไว้> — สร้าง QR ในเครื่องเท่านั้น ไม่ส่งออกเน็ต
+// แสดง QR บนจอ + เปิดเป็นรูปให้สแกน แล้วลบรูปทิ้งเมื่อสคริปต์จบ
+if (process.env.AUTH_QR_LIB) {
+  const { createRequire } = await import("node:module");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { unlinkSync } = await import("node:fs");
+  const { spawn } = await import("node:child_process");
+  const QR = createRequire(join(process.env.AUTH_QR_LIB, "x.js"))("qrcode");
+  console.log("\nสแกน QR นี้ด้วยแอป Authenticator (กด + > สแกนคิวอาร์โค้ด):\n");
+  console.log(await QR.toString(uri, { type: "terminal", small: true, errorCorrectionLevel: "M" }));
+  const png = join(tmpdir(), `totp-${crypto.randomUUID()}.png`);
+  await QR.toFile(png, uri, { width: 420, margin: 4, errorCorrectionLevel: "M" });
+  process.on("exit", () => { try { unlinkSync(png); } catch {} });
+  if (process.platform === "win32") spawn("cmd", ["/c", "start", '""', png], { detached: true, stdio: "ignore" }).unref();
+  console.log("(เปิดรูป QR ขนาดใหญ่ในหน้าต่างใหม่แล้ว — รูปจะถูกลบเมื่อจบขั้นตอนนี้)");
+}
 
 if (process.env.AUTH_TOTP_CHECK === "1") {
   const code = await ask("\nกรอกรหัส 6 หลักที่แอปแสดงเพื่อทดสอบ: ", false);
