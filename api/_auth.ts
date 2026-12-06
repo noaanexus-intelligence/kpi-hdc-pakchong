@@ -13,9 +13,10 @@
 //   AUTH_LOG     (ไม่บังคับ) ส่งบันทึกการเข้าใช้ไปฐานข้อมูลกลาง (Supabase) รูปแบบ JSON:
 //                {"url":"https://<ref>.supabase.co","key":"sb_publishable_...","token":"<ingest token>"}
 //                ไม่ตั้ง = ไม่บันทึก (เว็บทำงานปกติ); ส่ง log ไม่สำเร็จก็ไม่กระทบการ login
+//                ใช้ token เดียวกันอ่านรายชื่อผู้ใช้ที่ถูกระงับ (สั่งจากหน้า /admin) ด้วย
 //   AUTH_ADMINS  (ไม่บังคับ) ชื่อผู้ใช้ที่เปิดหน้า /admin ได้ คั่นด้วยจุลภาค เช่น "admin00242"
 //                ต้องเป็นบัญชีใน AUTH_USERS เท่านั้น (บัญชีผู้ทดสอบเป็นแอดมินไม่ได้)
-//   AUTH_LOG_READ (ไม่บังคับ) รูปแบบเดียวกับ AUTH_LOG แต่ใช้ read token สำหรับหน้า /admin
+//   AUTH_LOG_READ (ไม่บังคับ) รูปแบบเดียวกับ AUTH_LOG แต่ใช้ token ของแอดมิน (scope admin: อ่านบันทึก + ระงับผู้ใช้) สำหรับหน้า /admin
 
 declare const process: { env: Record<string, string | undefined> };
 
@@ -292,7 +293,7 @@ export function json(body: unknown, status = 200, extra: Record<string, string> 
 }
 
 // ---------- access log (บันทึกการเข้าใช้) ----------
-export type AuthEvent = "login_ok" | "login_fail" | "logout" | "page_view" | "admin_view";
+export type AuthEvent = "login_ok" | "login_fail" | "logout" | "page_view" | "admin_view" | "login_blocked";
 type LogConfig = { url: string; key: string; token: string };
 type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
@@ -362,6 +363,69 @@ export async function logEvent(
   }
 }
 
+// ---------- ระงับผู้ใช้ (สั่งจากหน้า /admin, ใช้ร่วมทุกเว็บ) ----------
+// อ่านรายชื่อผู้ที่ถูกระงับจากฐานข้อมูลกลางด้วย ingest token (AUTH_LOG) แล้วเก็บไว้ในหน่วยความจำ 20 วินาที
+// ฐานข้อมูลติดต่อไม่ได้ = ใช้รายชื่อล่าสุดที่เคยอ่านได้ (ถ้ายังไม่เคยอ่านได้เลย ถือว่าไม่มีใครถูกระงับ)
+// เพื่อไม่ให้ทุกคนรวมถึงแอดมินเข้าเว็บไม่ได้เมื่อฐานข้อมูลล่ม
+const SUSPENDED_TTL_MS = 20_000;
+let suspendedCache: { at: number; list: Set<string> } | null = null;
+let suspendedLoading: Promise<Set<string>> | null = null;
+
+export function resetSuspendedCache(): void {
+  suspendedCache = null;
+  suspendedLoading = null;
+}
+
+async function loadSuspended(fetchImpl: FetchLike): Promise<Set<string>> {
+  const cfg = getLogConfig();
+  if (!cfg) return new Set();
+  try {
+    const res = await fetchImpl(`${cfg.url.replace(/\/+$/, "")}/rest/v1/rpc/auth_suspended_users`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: cfg.key },
+      body: JSON.stringify({ p_token: cfg.token }),
+      signal: AbortSignal.timeout(1500),
+    });
+    const data = res.ok ? await res.json().catch(() => null) : null;
+    if (!Array.isArray(data)) throw new Error(`status=${res.status}`);
+    const list = new Set(data.filter((x): x is string => typeof x === "string").map((x) => x.toLowerCase()));
+    suspendedCache = { at: Date.now(), list };
+    return list;
+  } catch (e) {
+    console.warn(`[auth] suspended list unavailable (${e instanceof Error ? e.message : "error"})`);
+    // ลองใหม่ใน 5 วินาที โดยใช้รายชื่อเดิมไปก่อน
+    const list = suspendedCache?.list ?? new Set<string>();
+    suspendedCache = { at: Date.now() - SUSPENDED_TTL_MS + 5_000, list };
+    return list;
+  }
+}
+
+export async function isSuspended(
+  username: string,
+  fetchImpl: FetchLike = (input, init) => fetch(input, init),
+): Promise<boolean> {
+  if (!getLogConfig()) return false;
+  let list: Set<string>;
+  if (suspendedCache && Date.now() - suspendedCache.at < SUSPENDED_TTL_MS) list = suspendedCache.list;
+  else {
+    suspendedLoading ??= loadSuspended(fetchImpl).finally(() => {
+      suspendedLoading = null;
+    });
+    list = await suspendedLoading;
+  }
+  return list.has(username.toLowerCase());
+}
+
+export function sameOrigin(req: Request): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true; // บางเบราว์เซอร์ไม่ส่ง Origin กับ same-origin request
+  try {
+    return new URL(origin).host === new URL(req.url).host;
+  } catch {
+    return false;
+  }
+}
+
 // ---------- admin (หน้า /admin) ----------
 // แอดมิน = ชื่ออยู่ใน AUTH_ADMINS และเป็นบัญชีหลักใน AUTH_USERS (ผู้ทดสอบเป็นแอดมินไม่ได้)
 export function isAdmin(session: Session | null): boolean {
@@ -385,9 +449,19 @@ export function listTesters(): { u: string; n: string; x: number | null }[] {
   return (parseUsers(process.env.AUTH_USERS_TEST) || []).map((t) => ({ u: t.u, n: t.n || t.u, x: t.x ?? null }));
 }
 
-// เรียกฟังก์ชันอ่านบันทึกใน Supabase ด้วย read token (AUTH_LOG_READ)
+// รายชื่อบัญชีหลัก (AUTH_USERS) + เป็นแอดมินหรือไม่ (ไม่ส่ง hash / TOTP secret ออกไป)
+export function listMainUsers(): { u: string; n: string; admin: boolean }[] {
+  const admins = (process.env.AUTH_ADMINS || "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+  return (parseUsers(process.env.AUTH_USERS) || []).map((x) => ({
+    u: x.u,
+    n: x.n || x.u,
+    admin: admins.includes(x.u.toLowerCase()),
+  }));
+}
+
+// เรียกฟังก์ชันของหน้า /admin ใน Supabase ด้วย token ของแอดมิน (AUTH_LOG_READ, scope admin)
 export async function adminRpc(
-  fn: "admin_auth_summary" | "admin_auth_events",
+  fn: "admin_auth_summary" | "admin_auth_events" | "admin_user_controls" | "admin_set_user_suspended",
   args: Record<string, unknown>,
   fetchImpl: FetchLike = (input, init) => fetch(input, init),
 ): Promise<{ ok: boolean; status: number; data: unknown }> {

@@ -1,6 +1,7 @@
 import {
   getSecret,
   getUsers,
+  isSuspended,
   json,
   logEvent,
   newSessionId,
@@ -61,6 +62,13 @@ export async function POST(req: Request): Promise<Response> {
     console.warn(`[auth] login failed user=${JSON.stringify(username).slice(0, 40)} ip=${req.headers.get("x-forwarded-for") || "-"}`);
     await Promise.all([sleep(FAIL_DELAY_MS), logEvent(req, "login_fail", username)]);
     return json({ ok: false, error: "ชื่อผู้ใช้ รหัสผ่าน หรือรหัส 6 หลักไม่ถูกต้อง" }, 401);
+  }
+
+  // รหัสถูกแต่แอดมินระงับบัญชีไว้ (บอกเฉพาะคนที่รู้รหัสครบแล้ว)
+  if (await isSuspended(user.u)) {
+    console.warn(`[auth] login blocked (suspended) user=${user.u}`);
+    await logEvent(req, "login_blocked", user.u);
+    return json({ ok: false, error: "บัญชีนี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ" }, 403);
   }
 
   const now = Date.now();

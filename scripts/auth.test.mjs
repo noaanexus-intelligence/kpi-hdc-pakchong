@@ -23,8 +23,13 @@ const auth = await import("../api/_auth.ts");
 const SECRET = "test-secret-0123456789-abcdefghijklmnop";
 const TOTP = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"; // "12345678901234567890" (RFC 6238 test key)
 const PW = "correct horse battery";
+// รายชื่อผู้ถูกระงับที่ fetch จำลองตอบกลับ (rpc auth_suspended_users)
+const susp = { list: [], calls: 0 };
 
 async function setup() {
+  auth.resetSuspendedCache();
+  susp.list = [];
+  susp.calls = 0;
   const h = await auth.hashPassword(PW);
   process.env.AUTH_SECRET = SECRET;
   process.env.AUTH_USERS = JSON.stringify([{ u: "tester", n: "ผู้ทดสอบ", h, t: TOTP }]);
@@ -194,6 +199,10 @@ function captureFetch() {
   const calls = [];
   const orig = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/rpc/auth_suspended_users")) {
+      susp.calls++;
+      return new Response(JSON.stringify(susp.list), { status: 200 });
+    }
     calls.push({ url: String(url), init, body: JSON.parse(init.body) });
     return new Response("1", { status: 200 });
   };
@@ -328,4 +337,82 @@ test("middleware: /admin เฉพาะแอดมิน", async () => {
   assert.equal(api.status, 403);
   assert.equal((await api.json()).error, "forbidden");
   assert.equal(await mw(req("/", tokQa)), undefined); // หน้าอื่นยังเข้าได้
+});
+
+// ---------- ระงับผู้ใช้ (สั่งจากหน้า /admin) ----------
+test("isSuspended: ไม่ตั้ง AUTH_LOG = ไม่ตรวจ, อ่านรายชื่อแล้วจำไว้ 20 วินาที, ฐานข้อมูลล่มไม่ปิดเว็บ", async () => {
+  await setup();
+  const f = captureFetch();
+  try {
+    assert.equal(await auth.isSuspended("tester"), false);
+    assert.equal(susp.calls, 0);
+    process.env.AUTH_LOG = JSON.stringify(LOG);
+    susp.list = ["tester"];
+    assert.equal(await auth.isSuspended("Tester"), true);
+    assert.equal(await auth.isSuspended("other"), false);
+    assert.equal(susp.calls, 1); // ใช้ค่าที่จำไว้
+    // ฐานข้อมูลล่ม: ใช้รายชื่อเดิมต่อ
+    auth.resetSuspendedCache();
+    assert.equal(await auth.isSuspended("tester"), true);
+    globalThis.fetch = async () => { throw new TypeError("network"); };
+    auth.resetSuspendedCache();
+    assert.equal(await auth.isSuspended("tester"), false); // ยังไม่เคยอ่านได้ = ไม่บล็อก (fail-open)
+    // ตอบกลับผิดรูปแบบก็ไม่บล็อก
+    globalThis.fetch = async () => new Response('{"message":"forbidden"}', { status: 401 });
+    auth.resetSuspendedCache();
+    assert.equal(await auth.isSuspended("tester"), false);
+  } finally {
+    f.restore();
+  }
+});
+
+test("middleware: ผู้ใช้ที่ถูกระงับถูกเตะออก (ลบคุกกี้) ทั้งหน้าเว็บและ API", async () => {
+  await setup();
+  process.env.AUTH_LOG = JSON.stringify(LOG);
+  const { default: mw } = await import("../middleware.ts");
+  const f = captureFetch();
+  try {
+    const sid = auth.newSessionId();
+    const tok = await auth.signSession(auth.getUsers()[0], SECRET, Date.now(), sid);
+    const waits = [];
+    const ctx = { waitUntil: (p) => waits.push(p) };
+    susp.list = ["TESTER".toLowerCase()];
+    const page = await mw(new Request("https://x.test/", { headers: { accept: "text/html", cookie: `kpi_session=${tok}` } }), ctx);
+    assert.equal(page.status, 403);
+    assert.match(page.headers.get("set-cookie"), /^kpi_session=;.*Max-Age=0/);
+    assert.ok((await page.text()).includes("ถูกระงับ"));
+    const api = await mw(new Request("https://x.test/data/kpi.json", { headers: { cookie: `kpi_session=${tok}` } }), ctx);
+    assert.equal(api.status, 403);
+    assert.equal((await api.json()).error, "suspended");
+    await Promise.all(waits);
+    assert.deepEqual(f.calls.map((c) => [c.body.p_events[0].event, c.body.p_events[0].username, c.body.p_events[0].session_id]), [["login_blocked", "tester", sid]]);
+    // เปิดใช้คืน: เข้าได้ตามปกติ
+    susp.list = [];
+    auth.resetSuspendedCache();
+    assert.equal(await mw(new Request("https://x.test/data/kpi.json", { headers: { cookie: `kpi_session=${tok}` } }), ctx), undefined);
+  } finally {
+    f.restore();
+  }
+});
+
+test("login API: รหัสถูกแต่ถูกระงับ = 403 และบันทึก login_blocked, รหัสผิดยังเป็น 401", async () => {
+  await setup();
+  process.env.AUTH_LOG = JSON.stringify(LOG);
+  const { POST: login } = await import("../api/auth/login.ts");
+  const call = (body) => login(new Request("https://x.test/api/auth/login", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }));
+  const f = captureFetch();
+  try {
+    susp.list = ["tester"];
+    const code = await auth.totpAt(TOTP, Math.floor(Date.now() / 30000));
+    assert.equal((await call({ username: "tester", password: "wrong", code })).status, 401);
+    const r = await call({ username: "tester", password: PW, code });
+    assert.equal(r.status, 403);
+    assert.equal(r.headers.get("set-cookie"), null);
+    assert.match((await r.json()).error, /ระงับ/);
+    assert.deepEqual(f.calls.map((c) => c.body.p_events[0].event), ["login_fail", "login_blocked"]);
+  } finally {
+    f.restore();
+  }
 });
