@@ -10,6 +10,9 @@
 //                เมื่อถึงเวลา x จะ login ไม่ได้ และ session ที่เปิดค้างจะใช้ไม่ได้ทันที
 //                ลบตัวแปรนี้ (แล้ว redeploy) = ยกเลิกผู้ทดสอบทั้งหมดโดยไม่กระทบ AUTH_USERS
 //                ชื่อผู้ใช้ที่ซ้ำกับ AUTH_USERS จะถูกข้าม (บัญชีหลักมีสิทธิ์ก่อน)
+//   AUTH_LOG     (ไม่บังคับ) ส่งบันทึกการเข้าใช้ไปฐานข้อมูลกลาง (Supabase) รูปแบบ JSON:
+//                {"url":"https://<ref>.supabase.co","key":"sb_publishable_...","token":"<ingest token>"}
+//                ไม่ตั้ง = ไม่บันทึก (เว็บทำงานปกติ); ส่ง log ไม่สำเร็จก็ไม่กระทบการ login
 
 declare const process: { env: Record<string, string | undefined> };
 
@@ -19,7 +22,7 @@ const PBKDF2_ITERATIONS = 210_000;
 const MIN_SECRET_LENGTH = 32;
 
 export type AuthUser = { u: string; n?: string; h: string; t: string; x?: number };
-export type Session = { u: string; n: string; iat: number; exp: number };
+export type Session = { u: string; n: string; iat: number; exp: number; sid?: string };
 
 const enc = new TextEncoder();
 
@@ -213,9 +216,19 @@ async function hmacKey(secret: string): Promise<CryptoKey> {
   ]);
 }
 
-export async function signSession(user: AuthUser, secret: string, nowMs = Date.now()): Promise<string> {
+// รหัสประจำ session (ใช้โยง login กับการเปิดหน้าเว็บในบันทึกการเข้าใช้)
+export function newSessionId(): string {
+  return toB64Url(crypto.getRandomValues(new Uint8Array(9)));
+}
+
+export async function signSession(
+  user: AuthUser,
+  secret: string,
+  nowMs = Date.now(),
+  sid = newSessionId(),
+): Promise<string> {
   const iat = Math.floor(nowMs / 1000);
-  const session: Session = { u: user.u, n: user.n || user.u, iat, exp: iat + sessionTtlFor(user, nowMs) };
+  const session: Session = { u: user.u, n: user.n || user.u, iat, exp: iat + sessionTtlFor(user, nowMs), sid };
   const payload = toB64Url(enc.encode(JSON.stringify(session)));
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(secret), enc.encode(payload)));
   return `${payload}.${toB64Url(sig)}`;
@@ -273,4 +286,75 @@ export function json(body: unknown, status = 200, extra: Record<string, string> 
     status,
     headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...extra },
   });
+}
+
+// ---------- access log (บันทึกการเข้าใช้) ----------
+export type AuthEvent = "login_ok" | "login_fail" | "logout" | "page_view";
+type LogConfig = { url: string; key: string; token: string };
+type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
+
+function getLogConfig(): LogConfig | null {
+  const raw = process.env.AUTH_LOG;
+  if (!raw) return null;
+  try {
+    const c = JSON.parse(raw);
+    return c && typeof c.url === "string" && c.url.startsWith("https://") && typeof c.key === "string" && typeof c.token === "string"
+      ? c
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeHeader(v: string | null): string | null {
+  if (!v) return null;
+  try {
+    return decodeURIComponent(v);
+  } catch {
+    return v;
+  }
+}
+
+// ข้อมูลจาก request: เว็บไหน, IP, ตำแหน่งโดยประมาณ (จาก header ของ Vercel), เบราว์เซอร์, path
+export function describeRequest(req: Request) {
+  const url = new URL(req.url);
+  const h = req.headers;
+  const ip = (h.get("x-real-ip") || (h.get("x-forwarded-for") || "").split(",")[0]).trim();
+  return {
+    site: url.host,
+    ip: ip || null,
+    country: h.get("x-vercel-ip-country"),
+    region: decodeHeader(h.get("x-vercel-ip-country-region")),
+    city: decodeHeader(h.get("x-vercel-ip-city")),
+    user_agent: h.get("user-agent"),
+    path: url.pathname + url.search,
+  };
+}
+
+// ส่ง 1 เหตุการณ์ไปฐานข้อมูลกลาง; ไม่โยน error และรอไม่เกิน 2 วินาที
+export async function logEvent(
+  req: Request,
+  event: AuthEvent,
+  username?: string | null,
+  sessionId?: string | null,
+  fetchImpl: FetchLike = (input, init) => fetch(input, init),
+): Promise<boolean> {
+  const cfg = getLogConfig();
+  if (!cfg) return false;
+  try {
+    const res = await fetchImpl(`${cfg.url.replace(/\/+$/, "")}/rest/v1/rpc/log_auth_events`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: cfg.key },
+      body: JSON.stringify({
+        p_token: cfg.token,
+        p_events: [{ ...describeRequest(req), event, username: username ?? null, session_id: sessionId ?? null }],
+      }),
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!res.ok) console.warn(`[auth] access log failed status=${res.status}`);
+    return res.ok;
+  } catch {
+    console.warn("[auth] access log failed (network)");
+    return false;
+  }
 }

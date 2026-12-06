@@ -29,6 +29,7 @@ async function setup() {
   process.env.AUTH_SECRET = SECRET;
   process.env.AUTH_USERS = JSON.stringify([{ u: "tester", n: "ผู้ทดสอบ", h, t: TOTP }]);
   delete process.env.AUTH_USERS_TEST;
+  delete process.env.AUTH_LOG;
   return h;
 }
 
@@ -183,4 +184,106 @@ test("login API: ผู้ทดสอบได้คุกกี้อายุ
   assert.equal((await call("qa1")).status, 400);
   // บัญชีหลักยังได้ 12 ชม.
   assert.match((await login("tester")).headers.get("set-cookie"), /Max-Age=43200$/);
+});
+
+// ---------- บันทึกการเข้าใช้ (AUTH_LOG) ----------
+const LOG = { url: "https://example.supabase.co/", key: "sb_publishable_test", token: "t".repeat(40) };
+function captureFetch() {
+  const calls = [];
+  const orig = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init, body: JSON.parse(init.body) });
+    return new Response("1", { status: 200 });
+  };
+  return { calls, restore: () => { globalThis.fetch = orig; } };
+}
+
+test("logEvent: ไม่ตั้ง AUTH_LOG = ไม่ส่งอะไร, ตั้งแล้วส่งข้อมูลครบ", async () => {
+  await setup();
+  const f = captureFetch();
+  try {
+    const req = new Request("https://kpi.test/index.html?x=1", {
+      headers: {
+        "x-forwarded-for": "1.2.3.4, 10.0.0.1",
+        "x-vercel-ip-country": "TH",
+        "x-vercel-ip-country-region": "30",
+        "x-vercel-ip-city": "Pak%20Chong",
+        "user-agent": "UA-test",
+      },
+    });
+    assert.equal(await auth.logEvent(req, "page_view", "tester", "sid1"), false);
+    assert.equal(f.calls.length, 0);
+    process.env.AUTH_LOG = "{broken";
+    assert.equal(await auth.logEvent(req, "page_view", "tester", "sid1"), false);
+    process.env.AUTH_LOG = JSON.stringify(LOG);
+    assert.equal(await auth.logEvent(req, "page_view", "tester", "sid1"), true);
+    const c = f.calls[0];
+    assert.equal(c.url, "https://example.supabase.co/rest/v1/rpc/log_auth_events");
+    assert.equal(c.init.headers.apikey, LOG.key);
+    assert.equal(c.init.headers.Authorization, undefined);
+    assert.equal(c.body.p_token, LOG.token);
+    assert.deepEqual(c.body.p_events, [{
+      site: "kpi.test", ip: "1.2.3.4", country: "TH", region: "30", city: "Pak Chong",
+      user_agent: "UA-test", path: "/index.html?x=1", event: "page_view", username: "tester", session_id: "sid1",
+    }]);
+    // ฐานข้อมูลล่ม/เน็ตหลุด ต้องไม่โยน error
+    globalThis.fetch = async () => { throw new TypeError("network"); };
+    assert.equal(await auth.logEvent(req, "page_view", "tester"), false);
+  } finally {
+    f.restore();
+  }
+});
+
+test("middleware: บันทึกเฉพาะการเปิดหน้าเว็บของผู้ที่ login แล้ว ผ่าน waitUntil", async () => {
+  await setup();
+  process.env.AUTH_LOG = JSON.stringify(LOG);
+  const { default: mw } = await import("../middleware.ts");
+  const f = captureFetch();
+  try {
+    const sid = auth.newSessionId();
+    const tok = await auth.signSession(auth.getUsers()[0], SECRET, Date.now(), sid);
+    assert.equal((await auth.verifySession(tok, SECRET)).sid, sid);
+    const waits = [];
+    const ctx = { waitUntil: (p) => waits.push(p) };
+    const html = { accept: "text/html", cookie: `kpi_session=${tok}` };
+    assert.equal(await mw(new Request("https://x.test/", { headers: html }), ctx), undefined);
+    assert.equal(await mw(new Request("https://x.test/data/kpi.json", { headers: { cookie: `kpi_session=${tok}` } }), ctx), undefined);
+    assert.equal(await mw(new Request("https://x.test/api/x", { headers: html }), ctx), undefined);
+    assert.equal(await mw(new Request("https://x.test/", { method: "HEAD", headers: html }), ctx), undefined);
+    assert.equal((await mw(new Request("https://x.test/", { headers: { accept: "text/html" } }), ctx)).status, 302);
+    await Promise.all(waits);
+    assert.equal(waits.length, 1);
+    assert.equal(f.calls.length, 1);
+    const e = f.calls[0].body.p_events[0];
+    assert.equal(e.event, "page_view");
+    assert.equal(e.username, "tester");
+    assert.equal(e.session_id, sid);
+  } finally {
+    f.restore();
+  }
+});
+
+test("login/logout API: บันทึก login_ok, login_fail, logout พร้อม session id เดียวกัน", async () => {
+  await setup();
+  process.env.AUTH_LOG = JSON.stringify(LOG);
+  const { POST: login } = await import("../api/auth/login.ts");
+  const { POST: logout } = await import("../api/auth/logout.ts");
+  const call = (body) => login(new Request("https://x.test/api/auth/login", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }));
+  const f = captureFetch();
+  try {
+    const code = await auth.totpAt(TOTP, Math.floor(Date.now() / 30000));
+    assert.equal((await call({ username: "Ghost", password: PW, code })).status, 401);
+    const ok = await call({ username: "tester", password: PW, code });
+    assert.equal(ok.status, 200);
+    const tok = ok.headers.get("set-cookie").split(";")[0].split("=")[1];
+    const sid = (await auth.verifySession(tok, SECRET)).sid;
+    assert.equal((await logout(new Request("https://x.test/api/auth/logout", { method: "POST", headers: { cookie: `kpi_session=${tok}` } }))).status, 200);
+    assert.equal((await logout(new Request("https://x.test/api/auth/logout", { method: "POST" }))).status, 200);
+    const ev = f.calls.map((c) => c.body.p_events[0]).map((e) => [e.event, e.username, e.session_id]);
+    assert.deepEqual(ev, [["login_fail", "ghost", null], ["login_ok", "tester", sid], ["logout", "tester", sid]]);
+  } finally {
+    f.restore();
+  }
 });

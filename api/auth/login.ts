@@ -2,6 +2,8 @@ import {
   getSecret,
   getUsers,
   json,
+  logEvent,
+  newSessionId,
   sessionCookie,
   sessionTtlFor,
   signSession,
@@ -57,13 +59,15 @@ export async function POST(req: Request): Promise<Response> {
 
   if (!user || !passOk || !codeOk) {
     console.warn(`[auth] login failed user=${JSON.stringify(username).slice(0, 40)} ip=${req.headers.get("x-forwarded-for") || "-"}`);
-    await sleep(FAIL_DELAY_MS);
+    await Promise.all([sleep(FAIL_DELAY_MS), logEvent(req, "login_fail", username)]);
     return json({ ok: false, error: "ชื่อผู้ใช้ รหัสผ่าน หรือรหัส 6 หลักไม่ถูกต้อง" }, 401);
   }
 
   const now = Date.now();
-  const token = await signSession(user, secret, now);
+  const sid = newSessionId();
+  const token = await signSession(user, secret, now, sid);
   console.info(`[auth] login ok user=${user.u}`);
+  await logEvent(req, "login_ok", user.u, sid);
   return json({ ok: true, name: user.n || user.u }, 200, {
     "Set-Cookie": sessionCookie(token, sessionTtlFor(user, now)),
   });
